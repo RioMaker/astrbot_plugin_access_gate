@@ -92,6 +92,18 @@ def _import_runtime_module(name: str):
         raise ImportError(f"导入 {name} 失败：{exc}") from exc
 
 
+def _import_tool_executor():
+    # Patch the module that calls the function, not the definition imported
+    # by value from star.tool_execution in AstrBot 4.30.
+    module_name = "astrbot.core.astr_agent_runtime.tool_executor"
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name not in (module_name, "astrbot.core.astr_agent_runtime"):
+            raise  # A dependency failure is not an old host; fail closed.
+    return _import_runtime_module("astrbot.core.astr_agent_tool_exec")
+
+
 class BillingRuntime:
     """Call begin(event, plugin, provider, kwargs), then settle(ticket, reply, failed).
 
@@ -184,7 +196,7 @@ class BillingRuntime:
             handlers = _import_runtime_module(
                 "astrbot.core.pipeline.process_stage.method.star_request"
             )
-            tool_exec = _import_runtime_module("astrbot.core.astr_agent_tool_exec")
+            tool_exec = _import_tool_executor()
             registry = _import_runtime_module(
                 "astrbot.core.star.star_handler"
             ).star_handlers_registry

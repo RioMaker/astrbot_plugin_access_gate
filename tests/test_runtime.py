@@ -14,7 +14,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from astrbot_plugin_access_gate.economy import Economy
-from astrbot_plugin_access_gate.runtime import BillingRuntime, RuntimeGateDenied
+from astrbot_plugin_access_gate.runtime import (
+    BillingRuntime,
+    RuntimeGateDenied,
+    _import_tool_executor,
+)
 
 
 def reply(tokens=10, *, chunk=False):
@@ -198,6 +202,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "astrbot.core.pipeline.process_stage.stage": process_stage_module,
             "astrbot.core.pipeline.process_stage.method.star_request": self.handlers,
             "astrbot.core.astr_agent_tool_exec": self.tool_exec,
+            "astrbot.core.astr_agent_runtime.tool_executor": None,
             "astrbot.core.star.star_handler": registry_module,
             "astrbot.core.pipeline.process_stage.method.agent_request": request_stage_module,
             "astrbot.core.provider.entities": request_entities,
@@ -269,6 +274,40 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             payload["values"].update(changes)
             await service.update_settings(payload, "admin")
         return service
+
+    async def test_new_tool_executor_patches_the_consumer_not_the_definition(self):
+        new_name = "astrbot.core.astr_agent_runtime.tool_executor"
+        new_executor = ModuleType(new_name)
+        new_executor.call_local_llm_tool = self.tool_exec.call_local_llm_tool.__wrapped__
+        definition = new_executor.call_local_llm_tool
+        self.runtime.uninstall()
+        with patch.dict(sys.modules, {new_name: new_executor}):
+            self.assertTrue(self.runtime.install())
+            self.assertIs(self.tool_exec.call_local_llm_tool, definition)
+            self.assertIs(new_executor.call_local_llm_tool.__wrapped__, definition)
+            self.runtime.mark_chat(self.event)
+            command = self._loaded_plugin_command()
+            context = SimpleNamespace(context=SimpleNamespace(event=self.event))
+            async for _ in new_executor.call_local_llm_tool(
+                context, command, "decorator_handler"
+            ):
+                pass
+            async with asyncio.timeout(2):
+                with self.runtime.billing_scope(self.event):
+                    await self.provider.text_chat()
+            self.assertEqual(self.provider.requests, 2)
+            self.assertEqual([row[1] for row in self.started], [""])
+            self.assertEqual(len(self.finished), 1)
+            self.runtime.uninstall()
+            self.assertIs(new_executor.call_local_llm_tool, definition)
+
+    def test_tool_executor_does_not_fallback_when_a_dependency_is_missing(self):
+        error = ModuleNotFoundError("missing dependency", name="test_dependency")
+        with patch.object(importlib, "import_module", side_effect=error) as importer:
+            with self.assertRaises(ModuleNotFoundError) as caught:
+                _import_tool_executor()
+            self.assertIs(caught.exception, error)
+            importer.assert_called_once_with("astrbot.core.astr_agent_runtime.tool_executor")
 
     async def test_loaded_partial_command_and_tool_keep_plugin_identity(self):
         command = self._loaded_plugin_command()
